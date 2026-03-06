@@ -1,0 +1,139 @@
+---
+title: "Untitled"
+author: "Lucy Borkowski"
+date: "2025-12-14"
+output: html_document
+---
+
+```{r}
+library(dplyr)
+library(glmnet)
+library(car)
+library(pROC)
+
+
+train <- read.csv("Downloads/SkinCancerTrain (5).csv", stringsAsFactors = TRUE)
+test  <- read.csv("Downloads/SkinCancerTestNoY.csv", stringsAsFactors = TRUE)
+test_ids <- as.character(test$X)  
+
+train <- train %>% select(-X)
+test  <- test %>% select(-X)
+
+
+numeric_vars <- names(train)[sapply(train, is.numeric)]
+categorical_vars <- names(train)[sapply(train, is.factor) | sapply(train, is.character)]
+categorical_vars <- setdiff(categorical_vars, "Cancer")  # exclude response
+
+
+get_mode <- function(x) {
+  ux <- na.omit(unique(x))
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+
+for (v in numeric_vars) {
+  med <- median(train[[v]], na.rm = TRUE)
+  train[[v]][is.na(train[[v]])] <- med
+  test[[v]][is.na(test[[v]])] <- med
+}
+
+
+for (v in categorical_vars) {
+  md <- get_mode(train[[v]])
+  train[[v]][is.na(train[[v]])] <- md
+  if (v %in% names(test)) test[[v]][is.na(test[[v]])] <- md
+}
+
+train$Cancer <- factor(train$Cancer, levels=c("Benign","Malignant"))
+
+#engineer features:
+train$uv_adjusted <- train$avg_daily_uv * ifelse(train$sunscreen_freq %in% c("Always","Often"),0.5,1)
+test$uv_adjusted  <- test$avg_daily_uv * ifelse(test$sunscreen_freq %in% c("Always","Often"),0.5,1)
+
+train$outdoor_score <- train$avg_daily_uv + train$outdoor_job +
+                       ifelse(train$occupation %in% c("Outdoor","Service"), 1, 0)
+test$outdoor_score  <- test$avg_daily_uv + test$outdoor_job +
+                       ifelse(test$occupation %in% c("Outdoor","Service"), 1, 0)
+
+train$skin_risk <- ifelse(train$skin_tone %in% c("Fair","Light") & train$sunburns_last_year > 0,1,0)
+test$skin_risk  <- ifelse(test$skin_tone %in% c("Fair","Light") & test$sunburns_last_year > 0,1,0)
+
+train$age_cat <- cut(train$age, breaks=c(0,30,50,70,100), labels=c("Young","Adult","Senior","Elder"))
+test$age_cat  <- cut(test$age,  breaks=c(0,30,50,70,100), labels=c("Young","Adult","Senior","Elder"))
+
+train$age_cat <- factor(train$age_cat)
+test$age_cat  <- factor(test$age_cat, levels=levels(train$age_cat))
+
+train$sun_protection <- as.numeric(factor(train$sunscreen_freq)) +
+                       as.numeric(factor(train$hat_use)) +
+                       as.numeric(factor(train$clothing_protection))
+test$sun_protection <- as.numeric(factor(test$sunscreen_freq)) +
+                      as.numeric(factor(test$hat_use)) +
+                      as.numeric(factor(test$clothing_protection))
+
+train$lifestyle_risk <- as.numeric(factor(train$smoking_status)) +
+                        train$alcohol_drinks_per_week +
+                        ifelse(train$immunosuppressed=="Yes",1,0)
+test$lifestyle_risk <- as.numeric(factor(test$smoking_status)) +
+                       test$alcohol_drinks_per_week +
+                       ifelse(test$immunosuppressed=="Yes",1,0)
+
+train$skin_uv_interaction <- ifelse(train$skin_tone %in% c("Fair","Light"),1,0) * train$uv_adjusted
+test$skin_uv_interaction  <- ifelse(test$skin_tone %in% c("Fair","Light"),1,0) * test$uv_adjusted
+
+train$age_outdoor_interaction <- train$age * train$outdoor_score
+test$age_outdoor_interaction  <- test$age * test$outdoor_score
+
+engineered <- c("uv_adjusted","outdoor_score","skin_risk","sun_protection",
+                "lifestyle_risk","skin_uv_interaction","age_outdoor_interaction")
+
+for(f in engineered){
+  train[[f]][is.na(train[[f]])] <- 0
+  test[[f]][is.na(test[[f]])] <- 0
+}
+
+
+X_train <- model.matrix(Cancer ~ ., data=train)[,-1]
+X_test  <- model.matrix(~ ., data=test)[,-1]
+
+X_train <- as.data.frame(X_train)
+X_test  <- as.data.frame(X_test)
+
+missing_cols <- setdiff(colnames(X_train), colnames(X_test))
+for(col in missing_cols) X_test[[col]] <- 0
+X_test <- X_test[, colnames(X_train)]
+
+
+y_train <- ifelse(train$Cancer=="Malignant",1,0)
+
+
+num_vars <- names(X_train)[sapply(X_train, is.numeric)]
+num_vars <- setdiff(num_vars, "Cancer")
+
+X_train[num_vars] <- scale(X_train[num_vars])
+X_test[num_vars]  <- scale(X_test[num_vars])
+
+
+x_train_mat <- as.matrix(X_train)
+x_test_mat  <- as.matrix(X_test)
+
+cv_ridge <- cv.glmnet(x_train_mat, y_train, family="binomial", alpha=0)
+best_lambda <- cv_ridge$lambda.min
+
+ridge_model <- glmnet(x_train_mat, y_train, family="binomial", alpha=0, lambda=best_lambda)
+
+
+
+test_probs <- predict(ridge_model, newx=x_test_mat, type="response")
+test_pred  <- as.vector(ifelse(test_probs > 0.5, "Malignant","Benign"))
+
+submission <- data.frame(
+  ID = test_ids,
+  Cancer = test_pred,
+  stringsAsFactors = FALSE
+)
+
+head(submission)
+write.csv(submission, "logistic_submission_ridge4.csv", row.names = FALSE)
+```
+
